@@ -366,6 +366,21 @@ static inline uint32_t htonl(uint32_t v) {
 #define AES_CAP_CTR     (1u << 0)
 #define AES_CAP_INC32   (1u << 1)
 
+/* Fused GCM (klaussCPU crypto-gcm-fuse; check AES_CAP before use).  With
+ * GCM_FUSE (needs CTR), each CTR block also runs tag = (tag XOR X) * H, with
+ * X = OUT (the ciphertext), or IN with GCM_DEC.  LEN (1..15; 0 = 16) zeroes X
+ * bytes >= LEN for a final partial block; OUT is never masked.  AES BUSY
+ * covers OUT and the GHASH launch, and GCM BUSY covers the GHASH itself.
+ * AES_IN is single-buffered: write the next block only after AES BUSY drops.
+ * Don't use GCM_X/GO while a fused block is in flight. */
+#define AES_MODE_GCM_FUSE (1u << 1)
+#define AES_MODE_GCM_DEC  (1u << 2)
+#define AES_MODE_LEN(n)   (((uint32_t)(n) & 0x1Fu) << 8)
+#define AES_CAP_GCM_FUSE  (1u << 2)
+#define AES_CAP_GCM_DEC   (1u << 3)
+#define AES_CAP_GCM_LEN   (1u << 4)
+#define AES_CAP_GCM_TAGW  (1u << 5)   /* GCM_TAG0/1 writable (ignored while GCM BUSY) */
+
 /* AES-GCM / GHASH: 0xF00A_0080
  * Raw GHASH interface: tag = (tag XOR X) * H in GF(2^128).
  * Software sequences AES-CTR + these GHASH steps to build full AES-GCM. */
@@ -375,8 +390,8 @@ static inline uint32_t htonl(uint32_t v) {
 #define REG_GCM_H1      (*(volatile uint64_t *)(AES_BASE + 0x098u))  /* H bytes 8..15  */
 #define REG_GCM_X0      (*(volatile uint64_t *)(AES_BASE + 0x0A0u))  /* X bytes 0..7   */
 #define REG_GCM_X1      (*(volatile uint64_t *)(AES_BASE + 0x0A8u))  /* X bytes 8..15  */
-#define REG_GCM_TAG0    (*(volatile uint64_t *)(AES_BASE + 0x0B0u))  /* tag bytes 0..7  (RO) */
-#define REG_GCM_TAG1    (*(volatile uint64_t *)(AES_BASE + 0x0B8u))  /* tag bytes 8..15 (RO) */
+#define REG_GCM_TAG0    (*(volatile uint64_t *)(AES_BASE + 0x0B0u))  /* tag bytes 0..7  (RW with AES_CAP_GCM_TAGW) */
+#define REG_GCM_TAG1    (*(volatile uint64_t *)(AES_BASE + 0x0B8u))  /* tag bytes 8..15 (RW with AES_CAP_GCM_TAGW) */
 
 #define GCM_CTRL_GO     (1u << 0)  /* tag = (tag XOR X) * H; self-clearing */
 #define GCM_CTRL_RESET  (1u << 1)  /* tag = 0; self-clearing */

@@ -299,10 +299,89 @@ static void ghash_block(const uint8_t *data, size_t len) {
     gcm_ghash_block(lo, hi);
 }
 
+int aes_gcm_no_fuse;
+
+#define GCM_FUSE_CAPS (AES_CAP_CTR | AES_CAP_INC32 | AES_CAP_GCM_FUSE | \
+                       AES_CAP_GCM_DEC | AES_CAP_GCM_LEN)
+
+static int gcm_fused_ok(void) {
+    return !aes_gcm_no_fuse && (aes_hw_caps() & GCM_FUSE_CAPS) == GCM_FUSE_CAPS;
+}
+
+/* One-pass GCM on fused hardware: each CTR block also feeds GHASH with the
+ * ciphertext (OUT when encrypting, IN with GCM_DEC), so the data is read and
+ * written once.  tag receives the full tag (GHASH XOR E_K(J0)). */
+static void gcm_fused(const uint8_t *iv, const uint8_t *aad, size_t aad_len,
+                      const uint8_t *in, uint8_t *out, size_t len, int dec,
+                      uint8_t tag[16]) {
+    const size_t total = len;
+
+    aes_wait();
+    gcm_wait_done();
+    REG_AES_MODE = 0;
+
+    /* H = E_K(0^128). */
+    REG_AES_IN0 = 0; REG_AES_IN1 = 0;
+    REG_AES_CTRL = AES_CTRL_GO | AES_CTRL_ENC;
+    aes_wait();
+    REG_GCM_H0 = REG_AES_OUT0;
+    REG_GCM_H1 = REG_AES_OUT1;
+
+    REG_GCM_CTRL = GCM_CTRL_RESET;
+    for (size_t off = 0; off < aad_len; off += 16)
+        ghash_block(aad + off, (aad_len - off >= 16) ? 16 : (aad_len - off));
+
+    /* E_K(J0) as a CTR block with IN = 0; CTR is then J0+1. */
+    uint8_t j0[16] = {0};
+    memcpy(j0, iv, 12); j0[15] = 0x01;
+    REG_AES_CTR0 = ld64(j0);
+    REG_AES_CTR1 = ld64(j0 + 8);
+    REG_AES_MODE = AES_MODE_CTR | AES_MODE_INC32;
+    REG_AES_IN0 = 0;
+    REG_AES_IN1 = 0;
+    aes_wait_out();
+    uint64_t m0 = REG_AES_OUT0, m1 = REG_AES_OUT1;
+
+    const uint32_t mode = AES_MODE_CTR | AES_MODE_INC32 | AES_MODE_GCM_FUSE |
+                          (dec ? AES_MODE_GCM_DEC : 0u);
+    REG_AES_MODE = mode;
+    while (len >= 16) {
+        REG_AES_IN0 = ld64(in);
+        REG_AES_IN1 = ld64(in + 8);           /* starts CTR + GHASH */
+        aes_wait_out();
+        st64(out,     REG_AES_OUT0);
+        st64(out + 8, REG_AES_OUT1);
+        in += 16; out += 16; len -= 16;
+    }
+    if (len > 0) {
+        /* LEN zeroes GHASH input bytes >= len; the padding here is zero
+         * anyway, but for decrypt GHASH takes IN, so it must not be hashed. */
+        uint8_t blk[16] = {0}, o[16];
+        memcpy(blk, in, len);
+        REG_AES_MODE = mode | AES_MODE_LEN(len);
+        REG_AES_IN0 = ld64(blk);
+        REG_AES_IN1 = ld64(blk + 8);
+        aes_wait_out();
+        st64(o,     REG_AES_OUT0);
+        st64(o + 8, REG_AES_OUT1);
+        memcpy(out, o, len);
+    }
+    gcm_wait_done();                          /* last block's GHASH */
+    REG_AES_MODE = 0;
+
+    gcm_ghash_block(bswap64((uint64_t)aad_len * 8), bswap64((uint64_t)total * 8));
+    st64(tag,     REG_GCM_TAG0 ^ m0);
+    st64(tag + 8, REG_GCM_TAG1 ^ m1);
+}
+
 void aes_gcm_encrypt(const uint8_t *iv,
                      const uint8_t *aad, size_t aad_len,
                      const uint8_t *pt, uint8_t *ct, size_t len,
                      uint8_t tag_out[16]) {
+    if (gcm_fused_ok()) {
+        gcm_fused(iv, aad, aad_len, pt, ct, len, 0, tag_out);
+        return;
+    }
     /* 1. Compute H = AES_K(0^128) and load into GHASH unit. */
     REG_AES_IN0 = 0; REG_AES_IN1 = 0;
     REG_AES_CTRL = AES_CTRL_GO | AES_CTRL_ENC;
@@ -378,6 +457,13 @@ int aes_gcm_decrypt(const uint8_t *iv,
                     const uint8_t *ct, uint8_t *pt, size_t len,
                     const uint8_t tag_in[16]) {
     uint8_t computed_tag[16];
+    if (gcm_fused_ok()) {
+        gcm_fused(iv, aad, aad_len, ct, pt, len, 1, computed_tag);
+        uint8_t diff = 0;
+        for (int i = 0; i < 16; i++) diff |= computed_tag[i] ^ tag_in[i];
+        if (diff) { memset(pt, 0, len); return -1; }
+        return 0;
+    }
     /* GCM decrypt: GHASH over CT, then CTR-decrypt CT→PT. */
     /* 1. H and J0. */
     REG_AES_IN0 = 0; REG_AES_IN1 = 0;

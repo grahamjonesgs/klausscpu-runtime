@@ -1,8 +1,11 @@
 --- Captured UART output ---
-KlaussCPU crypto self-test 2 (CTR mode, SHA save/restore)
+KlaussCPU crypto self-test 2 (CTR mode, fused GCM, SHA save/restore)
 
 === AES CTR mode (AES_CAP=0x0) ===
 SKIP  AES CTR mode not in this bitstream
+
+=== Fused GCM (AES_CAP=0x0) ===
+SKIP  fused GCM not in this bitstream
 
 === SHA-256 save/restore (SHA_CAP=0x0) ===
 SKIP  SHA RESTORE not in this bitstream
