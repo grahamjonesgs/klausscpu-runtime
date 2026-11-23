@@ -735,6 +735,89 @@ What it took:
   `set_tid_address`, `brk`, `mmap(... MAP_PRIVATE|MAP_ANONYMOUS ...)`,
   `write(1, "hi\n", 3) = 3` and `exit_group(0)`.
 
+**ptrace: hardware single step and watchpoints (2026-11-23).** For
+lldb-server. The CPU's user single step and two data watchpoints
+(klaussCPU `MMU_PLAN.md` §13, `CPU_ARCHITECTURE.md` §13.5; in the release
+bitstream ustep_release_60bcc36, modelled by klausscc c4ba827 unless
+`--no-ustep`). The uapi, with the semantics, is
+`arch/klausscpu/include/uapi/asm/klausscpu-debug.h` (included by
+`<asm/ptrace.h>`); the code is `kernel/ptrace.c`.
+- **Probing:** `CPU_FEATURES[28]` (step) makes `arch_has_single_step()`
+  true; without it `PTRACE_SINGLESTEP` fails with EIO as before.
+  `[29]` (watchpoints) enables the regset; without it the regset reads 0
+  slots and enabling a slot fails with ENODEV. The kernel never touches the
+  watchpoint SRs (ILLEGAL on older bitstreams) unless a slot is enabled.
+- **Dispatch:** ECAUSE is 13 bits; the cause is `[7:0]` (`ECAUSE_CAUSE_MASK`).
+  STEP (14) and WATCH (15) go to `klausscpu_do_udbg`. From kernel mode
+  either is impossible (SS arms only on an IRET to user mode; ptrace's
+  watchpoints are U = 1), so it WARNs once and disarms.
+- **Single step** is frame bit 45 (SS) of the tracee's user frame.
+  `user_enable_single_step` sets it, `TIF_SINGLESTEP` and
+  `SYSCALL_EXIT_TRAP`; every other resume, fork and detach clears them.
+  STEP reports SIGTRAP / TRAP_TRACE, si_addr = the instruction that ran
+  (EADDR), PC = its successor. SETREGSET, POKEUSR and rt_sigreturn write
+  only the PC and flags of the frame, so user space can't set SS.
+- **A stepped SYSCALL** takes no STEP (the hardware delivers it with SS = 1
+  in the SYSCALL frame). The generic entry code's syscall-exit report
+  (`SYSCALL_EXIT_TRAP` → `user_single_step_report`) stops the tracee with
+  SIGTRAP / TRAP_TRACE after the call returns, PC = the next instruction,
+  si_addr = the SYSCALL (`klausscpu_do_syscall` now puts its address in
+  `regs->eaddr`, which the hardware leaves 0). A stepped fault (page
+  fault, TLB miss) is retried with SS set and still counts as one step; a
+  misaligned access the kernel emulates reports the step itself
+  (`klausscpu_emulated_step`).
+- **Signals while stepping** follow x86 and arm64: after the signal frame is
+  built the tracee stops (`signal_setup_done(..., stepping)` →
+  `ptrace_notify(SIGTRAP)`) at the handler's first instruction before it
+  runs, and SS is cleared there, so the tracer's next request decides:
+  PTRACE_SINGLESTEP runs that one instruction, PTRACE_CONT the handler.
+  This is what lldb expects from Linux on those targets (a step never
+  silently runs a whole handler, and never skips its first instruction).
+- **Watchpoints:** per thread in `thread_struct` (2 × addr/ctrl, `watch_on`,
+  `watch_hit`), through the regset `NT_KLAUSSCPU_HW_WATCH` (0xb00: a free
+  note range, 0xb00–0xbff, taken for KlaussCPU): `struct
+  klausscpu_hw_watch` = `u32 info` (read-only: slots, 2 or 0), `u32 hit`
+  (read-only: the last hit's WP0/WP1/WRITE/STEP bits) and 2 ×
+  `{u64 addr, u32 ctrl, u32 pad}`, as arm64's `user_hwdebug_state`.
+  SETREGSET checks the whole write first: only ctrl bits [10:0], and an
+  enabled slot (R or W) needs a nonzero byte mask and an 8-byte-aligned
+  user address; U is forced on. No perf hw_breakpoint layer: two fixed
+  slots, set only by ptrace, didn't need it.
+- **Context switch:** the SRs hold current's watchpoints or none.
+  `switch_to` reloads them only when prev or next has one enabled, so other
+  switches pay two loads. A thread's watchpoints change only while it is
+  stopped for its tracer (regset, detach: its SRs aren't loaded then) or
+  in execve (flush_thread clears them and the SRs, preemption off). Not
+  inherited by fork or clone; cleared by execve and PTRACE_DETACH.
+- **A hit** reports SIGTRAP / TRAP_HWBKPT, si_addr = the access address,
+  PC = the next instruction (the access completed), and the regset's `hit`
+  says which slot. A watched instruction that was also the stepped one is
+  one TRAP_HWBKPT stop with `hit` bit STEP; SS stays, so stepping goes on.
+  With U = 1 no kernel access hits (`copy_to_user`, `read()` into the
+  watched buffer), and neither does a misaligned access the kernel emulates.
+- **Console:** a TRAP (software breakpoint) in a traced task no longer
+  prints the "trap at pc" line, so a debugger's breakpoints don't fill the
+  log; other faults print as before.
+- **A tracer that dies without detaching** leaves SS or watchpoints behind:
+  a STEP or WATCH for an untraced task drops them instead of killing it with
+  SIGTRAP.
+- **LR/SC:** every exception clears the reservation, so a stepped SC always
+  fails and an LR … SC loop stepped one instruction at a time never ends;
+  a watchpoint hit inside the loop livelocks it the same way. The debugger
+  must step over the whole sequence (lldb's RISC-V atomic-sequence
+  handling is the model). Documented in the uapi header; nothing for the
+  kernel to do.
+- **Test:** `linux/userland/tests/ptrace-step` (`run.sh` builds it, static),
+  in `linux.sh busybox`: steps a hand-written block (each PC and si_addr,
+  a taken branch, CALL, RET), PTRACE_CONT after stepping (2000
+  instructions, no stop), a stepped getpid, a step into a SIGUSR1 handler,
+  a grandchild forked by a stepped clone (exits normally), SETREGSET/POKEUSR
+  not setting SS, the regset's checks, write and read watchpoints (si_addr,
+  PC, `hit`), the byte mask, clearing, and `read()` into a watched buffer
+  (no hit). `LINUX_USTEP=0 linux.sh <out> busybox` runs the emulator with
+  `--no-ustep`: the test says "single step not supported" and
+  "watchpoints not supported" and passes.
+
 ### Board results (release bitstream from QSPI)
 
 Measured on the board (klaussCPU master 2743116, mmu-sd 5648f75 LEAN,

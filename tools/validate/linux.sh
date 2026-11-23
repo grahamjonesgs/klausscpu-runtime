@@ -11,8 +11,10 @@
 #                    /proc, tmpfs, fork+execve of the musl test program, and
 #                    unaligntest (misaligned access emulation)
 #   busybox          initramfs "busybox": busybox init and ash (musl,
-#                    linux/userland/busybox.sh), a scripted session, and
+#                    linux/userland/busybox.sh), a scripted session,
 #                    mmio-test (/dev/klausscpu-mmio, linux/userland/tests/mmio)
+#                    and ptrace-step (ptrace's hardware single step and
+#                    watchpoints, linux/userland/tests/ptrace-step)
 #   ssh              initramfs "busybox" with Dropbear (linux/userland/
 #                    dropbear.sh): key, server and an SSH login over loopback
 #   net              (board only) the busybox profile with Dropbear: boots,
@@ -74,6 +76,9 @@
 #   m3               the libc-free milestone-3 /init (no input)
 # LINUX_BUSYBOX_PREBUILT=1 reuses linux-ws/busybox-build/busybox instead of
 # running linux/userland/busybox.sh.
+# LINUX_USTEP=0 (emulator) models a bitstream without the user single step
+# and watchpoints (klausscc --no-ustep, klaussCPU MMU_PLAN §13): every mode
+# must still pass, and busybox's ptrace-step reports them unsupported.
 # Each expected line must appear in the UART output, in order
 # (<outdir>/<step>.out has the run, <outdir>/<step>.expect the lines).
 # Needs linux-ws/linux (linux/fetch.sh).  Exits 1 on any failure.
@@ -109,6 +114,16 @@ fi
 [ $SD = 0 ] || "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--sd-native' ||
   die "$KLAUSSCC has no --sd-image/--sd-native: build klausscc's mmu branch"
 case $WHERE in emu|board) ;; *) die "unknown target $WHERE" ;; esac
+USTEP_ARGS=()
+USTEP=1
+if [ "${LINUX_USTEP:-1}" = 0 ]; then
+  [ "$WHERE" = emu ] || die "LINUX_USTEP=0 is for the emulator"
+  "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--no-ustep' || die "$KLAUSSCC has no --no-ustep"
+  USTEP_ARGS=(--no-ustep)
+  USTEP=0
+elif [ "$WHERE" = emu ] && ! "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--no-ustep'; then
+  USTEP=0	# a klausscc before the feature (c4ba827) doesn't model it
+fi
 "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--uart-prompt' ||
   die "$KLAUSSCC has no --uart-prompt: build klausscc's mmu branch and set KLAUSSCC"
 [ -d "$RT/linux-ws/linux/.git" ] || die "no kernel checkout: run linux/fetch.sh"
@@ -147,6 +162,10 @@ if [ "$MODE" = busybox ] || [ "$MODE" = ssh ] || [ "$MODE" = net ] || [ "$MODE" 
     KLAUSSCPU_SYSROOT=$RT/linux-ws/sysroot "$RT/linux/userland/tests/mmio/run.sh" "$OUT" >"$OUT/mmio-test.log" 2>&1 ||
       { echo "FAIL mmio-test build (see $OUT/mmio-test.log)"; exit 1; }
     printf 'file /bin/mmio-test %s 0755 0 0\n' "$OUT/mmio-test" >"$OUT/extra.list"
+    # ptrace-step: single step and watchpoints (linux/userland/tests/ptrace-step).
+    KLAUSSCPU_SYSROOT=$RT/linux-ws/sysroot "$RT/linux/userland/tests/ptrace-step/run.sh" "$OUT" >"$OUT/ptrace-step.log" 2>&1 ||
+      { echo "FAIL ptrace-step build (see $OUT/ptrace-step.log)"; exit 1; }
+    printf 'file /bin/ptrace-step %s 0755 0 0\n' "$OUT/ptrace-step" >>"$OUT/extra.list"
     export INITRAMFS_EXTRA=$OUT/extra.list
   fi
   if [ "$MODE" = rootfs ]; then
@@ -270,7 +289,7 @@ run_step() {
       "${input[@]}" </dev/null >"$OUT/$1.out" 2>&1
   else
     timeout "$3" "$KLAUSSCC" -i "$OUT/vmlinux" --emulate --max-instructions "$2" \
-      "${EMU_ARGS[@]}" "${input[@]}" </dev/null >"$OUT/$1.out" 2>&1
+      "${EMU_ARGS[@]}" "${USTEP_ARGS[@]}" "${input[@]}" </dev/null >"$OUT/$1.out" 2>&1
     if [ -n "${4:-}" ]; then
       grep -aq 'stop = InputDone' "$OUT/$1.out" || bad "$1: the session did not finish ($(grep -ao 'stop = [A-Za-z]*' "$OUT/$1.out"))"
     fi
@@ -366,7 +385,7 @@ dma_fault_boots() {
   EMU_ARGS=(--sd-image "$OUT/$n.img" --sd-fault "$f" --sd-native "${SD_DMA_ARGS[@]}" "${SD_HS_ARGS[@]}")
   cp "$OUT/dmafault.in" "$OUT/$n.in"
   timeout 2400 "$KLAUSSCC" -i "$OUT/vmlinux" --emulate --max-instructions 20000000000 \
-    "${EMU_ARGS[@]}" --uart-in "$OUT/$n.in" --uart-prompt '$ ' </dev/null >"$OUT/$n.out" 2>&1
+    "${EMU_ARGS[@]}" "${USTEP_ARGS[@]}" --uart-in "$OUT/$n.in" --uart-prompt '$ ' </dev/null >"$OUT/$n.out" 2>&1
   echo "$n: $(grep -ao 'Emulator finished: [0-9]* instructions, stop = [A-Za-z]*' "$OUT/$n.out")"
   grep -aq 'Kernel panic - not syncing: klausscpu-sd: the SD DMA engine does not stop' "$OUT/$n.out" ||
     bad "$n: no panic"
@@ -428,6 +447,7 @@ mkdir /tmp/t && echo hi > /tmp/t/f && cat /tmp/t/f
 cat /proc/self/comm
 sh -c 'exit 3'; echo status $?
 mmio-test
+ptrace-step
 EOF2
   cat >"$OUT/busybox.expect" <<'EOF2'
 Run /init as init process
@@ -480,7 +500,36 @@ PASS wronly-wait
 PASS nonroot-open
 PASS nocap-open
 mmio-test: PASS
+ptrace-step
 EOF2
+  # On the board this needs a bitstream with the feature (the release one).
+  if [ $USTEP = 1 ] || [ "$WHERE" = board ]; then
+    cat >>"$OUT/busybox.expect" <<'EOF2'
+PASS step
+PASS cont-after-step
+PASS step-syscall
+PASS step-signal
+PASS fork-no-step
+PASS step-emulated
+PASS setregs-no-ss
+PASS watch-regset
+PASS watch-write
+PASS watch-read
+PASS watch-mask
+PASS watch-clear
+PASS watch-kernel-write
+PASS watch-step
+ptrace-step: PASS
+EOF2
+  else
+    cat >>"$OUT/busybox.expect" <<'EOF2'
+ptrace-step: single step not supported
+ptrace-step: watchpoints not supported
+PASS watch-enodev
+PASS setregs-no-ss
+ptrace-step: PASS
+EOF2
+  fi
   run_step busybox 20000000000 900 '$ '
 elif [ "$MODE" = rootfs ]; then
   # sdinit loop-mounts the ext4 image and switches to it; busybox init and

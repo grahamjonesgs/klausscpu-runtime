@@ -251,6 +251,28 @@ clang -O2 -fPIC -shared lib.c -o libx.so
   took deflate.c -O2 from 109 s to 30 s (hardware TLB walker, I-cache, L2,
   a call-graph function order, PGO + ThinLTO); that work is finished.
 
+## ptrace: single step and watchpoints (2026-11-23)
+
+The kernel gives tracers (strace today, lldb-server next) the CPU's user
+single step and two data watchpoints (klaussCPU `MMU_PLAN.md` §13; in the
+release bitstream, and in klausscc unless `--no-ustep`).
+- `PTRACE_SINGLESTEP` works where `CPU_FEATURES[28]` is set (EIO
+  elsewhere): SIGTRAP / TRAP_TRACE after each instruction, one stop after a
+  stepped system call returns, and a stop at a signal handler's first
+  instruction before it runs (as x86 and arm64).
+- Watchpoints: the regset `NT_KLAUSSCPU_HW_WATCH` (0xb00), two slots of an
+  aligned doubleword with a byte mask, for loads and/or stores, user
+  accesses only. A hit is SIGTRAP / TRAP_HWBKPT with si_addr = the access
+  address; the regset's `hit` word names the slot.
+- The uapi and its rules: `arch/klausscpu/include/uapi/asm/klausscpu-debug.h`.
+  Design and test: `LINUX_PLAN.md`, "ptrace: hardware single step and
+  watchpoints".
+- Test: `linux/userland/tests/ptrace-step/run.sh` builds `ptrace-step`;
+  `tools/validate/linux.sh <out> busybox` runs it on the emulator
+  (`LINUX_USTEP=0`: the feature absent).
+- A stepped SC always fails (exceptions clear the reservation): a debugger
+  must step over LR … SC loops as a whole.
+
 ## Performance, where the time goes
 
 For details see `LINUX_PLAN.md`: "TLB size and refill" and "Where Python's
