@@ -272,6 +272,11 @@ release bitstream, and in klausscc unless `--no-ustep`).
   (`LINUX_USTEP=0`: the feature absent).
 - A stepped SC always fails (exceptions clear the reservation): a debugger
   must step over LR … SC loops as a whole.
+- On the board (2026-11-23, ustep_release_60bcc36, kernel 5780a4a): all 15
+  ptrace-step cases PASS, board-check 19/19. lldb on the PC debugs programs
+  through `lldb-server` on the board (klausscpu-llvm `LLDB_SERVER.md`;
+  `DEBUGGING.md`, "Linux programs"): breakpoints, `bt`, `si` and a
+  hardware watchpoint hit.
 
 ## Performance, where the time goes
 

@@ -186,6 +186,63 @@ Differences from the emulator:
   until the next `--board` session or the next ordinary UART load (which
   clears all debugger state), or the CPU reset button.
 
+## Linux programs (lldb-server)
+
+Programs running under Linux on the board (or on the emulator) are debugged
+with `lldb-server` on the board and `lldb` / `lldb-dap` on the PC, over the
+network.  Full details: klausscpu-llvm `llvm/lib/Target/KlaussCPU/LLDB_SERVER.md`.
+
+```
+VS Code ─DAP─▶ lldb-dap ─gdb-remote (TCP)─▶ lldb-server on the board ─ptrace─▶ program
+```
+
+Needs a kernel with dfa9c3c (ptrace single step and watchpoints) on the
+`ustep_release_60bcc36` bitstream or later.
+
+**Build** (klausscpu-llvm; static, 8 MB):
+
+```sh
+llvm/lib/Target/KlaussCPU/lldb/build-lldb-server.sh   # -> build-lldb-server/lldb-server
+scp build-lldb-server/lldb-server root@192.168.68.59:/usr/local/bin/
+```
+
+**Debug** a program built with `-g` (static or `-fPIE -pie`):
+
+```sh
+board$ lldb-server gdbserver 0.0.0.0:1234 /root/prog        # or: --attach <pid>
+pc$    ../klausscpu-llvm/build/bin/lldb prog
+(lldb) platform select remote-linux --sysroot linux-ws/dyn/sysroot
+(lldb) gdb-remote 192.168.68.59:1234
+(lldb) b main
+(lldb) c
+```
+
+Platform mode: `lldb-server platform --server --listen '*:1234'
+--min-gdbserver-port 1240 --max-gdbserver-port 1250` on the board, then
+`platform select remote-linux`, `platform connect connect://192.168.68.59:1234`,
+`target create prog`, `run`.
+
+**VS Code** (`.vscode/launch.json`; start the server on the board first):
+
+```json
+{
+  "name": "KlaussCPU Linux: attach to lldb-server on the board",
+  "type": "lldb-dap",
+  "request": "attach",
+  "debugAdapterExecutable": "${workspaceFolder}/../klausscpu-llvm/build/bin/lldb-dap",
+  "program": "${workspaceFolder}/prog",
+  "initCommands": ["platform select remote-linux --sysroot ${workspaceFolder}/linux-ws/dyn/sysroot"],
+  "attachCommands": ["target create ${workspaceFolder}/prog", "gdb-remote 192.168.68.59:1234"]
+}
+```
+
+Behaviour: TRAP breakpoints; hardware single step; LR/SC sequences are
+stepped over as a whole (a stepped SC always fails); 2 hardware
+watchpoints, each up to 8 bytes in one aligned doubleword, reported after
+the access; threads; shared libraries through musl's rendezvous.  Don't put
+a *read* watchpoint on a word an LR/SC loop uses (a lock, an atomic counter)
+and continue: every hit clears the reservation, so the loop never finishes.
+
 ## Limitations (for now)
 
 - **No calling target functions** from expressions (`p foo()`).  Reading
