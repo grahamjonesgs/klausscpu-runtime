@@ -798,9 +798,17 @@ bitstream ustep_release_60bcc36, modelled by klausscc c4ba827 unless
 - **Console:** a TRAP (software breakpoint) in a traced task no longer
   prints the "trap at pc" line, so a debugger's breakpoints don't fill the
   log; other faults print as before.
-- **A tracer that dies without detaching** leaves SS or watchpoints behind:
-  a STEP or WATCH for an untraced task drops them instead of killing it with
-  SIGTRAP.
+- **Tracer identity:** `thread_struct.udbg_owner` holds a `struct pid`
+  reference to the tracer that armed SS or the watchpoints (set by
+  `user_enable_single_step` and the watch SETREGSET; dropped by detach and
+  `exit_thread`, `HAVE_EXIT_THREAD`; never copied by fork). A tracer that
+  dies without detaching leaves its state behind, so a STEP or WATCH is
+  delivered only if `ptrace_parent(current)` is the owner; otherwise (no
+  tracer, or a different one) SS and the watchpoints are dropped quietly,
+  without SIGTRAP. A new tracer also never sees the old state: its first
+  regset access, or its first arm, clears whatever a different owner left.
+  A WATCH with `watch_on == 0` WARNs once, zeroes both CTRL SRs and doesn't
+  signal.
 - **LR/SC:** every exception clears the reservation, so a stepped SC always
   fails and an LR … SC loop stepped one instruction at a time never ends;
   a watchpoint hit inside the loop livelocks it the same way. The debugger
@@ -811,10 +819,13 @@ bitstream ustep_release_60bcc36, modelled by klausscc c4ba827 unless
   in `linux.sh busybox`: steps a hand-written block (each PC and si_addr,
   a taken branch, CALL, RET), PTRACE_CONT after stepping (2000
   instructions, no stop), a stepped getpid, a step into a SIGUSR1 handler,
-  a grandchild forked by a stepped clone (exits normally), SETREGSET/POKEUSR
-  not setting SS, the regset's checks, write and read watchpoints (si_addr,
+  a grandchild forked by a stepped clone (auto-attached by TRACEFORK: it
+  must exit normally with no SIGTRAP and no watchpoints), SETREGSET/POKEUSR
+  and a forged rt_sigreturn not setting SS (a step, then CONT with no
+  TRAP_TRACE), the regset's checks, write and read watchpoints (si_addr,
   PC, `hit`), the byte mask, clearing, and `read()` into a watched buffer
-  (no hit). `LINUX_USTEP=0 linux.sh <out> busybox` runs the emulator with
+  (no hit, regset unchanged). `linux.sh` fails on a kernel `WARNING: ...
+  CPU#n`. `LINUX_USTEP=0 linux.sh <out> busybox` runs the emulator with
   `--no-ustep`: the test says "single step not supported" and
   "watchpoints not supported" and passes.
 

@@ -48,20 +48,72 @@ static bool has_uwatch(void)
 	return klausscpu_cpu_features & CPU_FEAT_UWATCH;
 }
 
+static void user_disable_single_step_nr(struct task_struct *child);
+static void watch_clear(struct thread_struct *t);
+
+static void udbg_release(struct thread_struct *t)
+{
+	put_pid(t->udbg_owner);
+	t->udbg_owner = NULL;
+}
+
+static bool is_tracer_of(struct task_struct *target)
+{
+	return target->ptrace && target->parent == current;
+}
+
+/*
+ * The tracer's request (current) on a stopped @target: state armed by an
+ * earlier tracer that died without detaching is dropped, so a new tracer
+ * neither sees it in the regset nor gets its SIGTRAP.
+ */
+static void udbg_drop_stale(struct task_struct *target)
+{
+	struct thread_struct *t = &target->thread;
+
+	if (!is_tracer_of(target) || !t->udbg_owner || t->udbg_owner == task_pid(current))
+		return;
+	user_disable_single_step_nr(target);
+	watch_clear(t);
+	udbg_release(t);
+}
+
+/* The tracer's request that arms SS or a watchpoint: current owns the state. */
+static void udbg_claim(struct task_struct *target)
+{
+	struct thread_struct *t = &target->thread;
+
+	udbg_drop_stale(target);
+	if (!t->udbg_owner)
+		t->udbg_owner = get_pid(task_pid(current));
+}
+
 /* PTRACE_SINGLESTEP (only where arch_has_single_step()). */
 void user_enable_single_step(struct task_struct *child)
 {
+	udbg_claim(child);
 	task_pt_regs(child)->frame |= FRAME_SS;
 	set_tsk_thread_flag(child, TIF_SINGLESTEP);
 	set_task_syscall_work(child, SYSCALL_EXIT_TRAP);
 }
 
-/* Every other resume, fork (copy_process) and detach. */
-void user_disable_single_step(struct task_struct *child)
+static void user_disable_single_step_nr(struct task_struct *child)
 {
 	task_pt_regs(child)->frame &= ~FRAME_SS;
 	clear_tsk_thread_flag(child, TIF_SINGLESTEP);
 	clear_task_syscall_work(child, SYSCALL_EXIT_TRAP);
+}
+
+/* Every other resume, fork (copy_process) and detach. */
+void user_disable_single_step(struct task_struct *child)
+{
+	user_disable_single_step_nr(child);
+}
+
+/* exit_thread (HAVE_EXIT_THREAD): also a failed fork's. */
+void exit_thread(struct task_struct *tsk)
+{
+	udbg_release(&tsk->thread);
 }
 
 static void watch_load(const struct thread_struct *t)
@@ -111,26 +163,36 @@ void ptrace_disable(struct task_struct *child)
 {
 	user_disable_single_step(child);
 	watch_clear(&child->thread);
+	udbg_release(&child->thread);
 }
 
 /*
- * A STEP or WATCH for a task nobody traces any more (its tracer exited
- * without PTRACE_DETACH): drop the step and the watchpoints rather than
- * kill it with SIGTRAP.
+ * A STEP or WATCH for a task whose tracer isn't the one that armed it
+ * (it exited without PTRACE_DETACH, and nobody or a new tracer follows):
+ * drop the step and the watchpoints rather than kill it with SIGTRAP.
  */
-static bool udbg_untraced(void)
+static bool udbg_unowned(void)
 {
-	if (likely(current->ptrace))
+	struct thread_struct *t = &current->thread;
+	struct task_struct *tracer;
+	bool owned;
+
+	rcu_read_lock();
+	tracer = ptrace_parent(current);
+	owned = tracer && t->udbg_owner && task_pid(tracer) == t->udbg_owner;
+	rcu_read_unlock();
+	if (likely(owned))
 		return false;
-	user_disable_single_step(current);
+	user_disable_single_step_nr(current);
 	klausscpu_watch_flush();
+	udbg_release(t);
 	return true;
 }
 
 /* A completed single step of the instruction at @addr. */
 static void step_report(unsigned long addr)
 {
-	if (!udbg_untraced())
+	if (!udbg_unowned())
 		force_sig_fault(SIGTRAP, TRAP_TRACE, (void __user *)addr);
 }
 
@@ -177,7 +239,13 @@ void klausscpu_do_udbg(struct pt_regs *regs, unsigned long cause)
 	state = irqentry_enter(regs);
 	if ((cause & ECAUSE_CAUSE_MASK) == EXC_STEP) {
 		step_report(regs->eaddr);
-	} else if (!udbg_untraced()) {
+	} else if (unlikely(!current->thread.watch_on)) {
+		/* A WATCH with nothing armed: shouldn't happen; make sure of it. */
+		WARN_ONCE(1, "KlaussCPU: WATCH with no watchpoint armed (ecause %lx eaddr %lx)\n",
+			  cause, regs->eaddr);
+		mtsr(SR_WP0_CTRL, 0);
+		mtsr(SR_WP1_CTRL, 0);
+	} else if (!udbg_unowned()) {
 		/*
 		 * TRAP_HWBKPT even when the watched instruction was also the
 		 * stepped one (ECAUSE.SSTEP, then KLAUSSCPU_WATCH_HIT_STEP): one
@@ -253,6 +321,7 @@ static int hw_watch_get(struct task_struct *target, const struct user_regset *re
 {
 	struct klausscpu_hw_watch w;
 
+	udbg_drop_stale(target);
 	hw_watch_fill(target, &w);
 	return membuf_write(&to, &w, sizeof(w));
 }
@@ -273,6 +342,7 @@ static int hw_watch_set(struct task_struct *target, const struct user_regset *re
 	unsigned int on = 0;
 	int i, ret;
 
+	udbg_drop_stale(target);
 	hw_watch_fill(target, &w);
 	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &w, 0, sizeof(w));
 	if (ret)
@@ -297,6 +367,8 @@ static int hw_watch_set(struct task_struct *target, const struct user_regset *re
 		t->watch_ctrl[i] = w.wp[i].ctrl ? w.wp[i].ctrl | KLAUSSCPU_WATCH_U : 0;
 	}
 	t->watch_on = on;
+	if (on)
+		udbg_claim(target);
 	return 0;
 }
 

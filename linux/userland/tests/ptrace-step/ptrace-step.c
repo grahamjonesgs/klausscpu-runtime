@@ -401,13 +401,41 @@ static void test_signal(void)
 	pass("step-signal");
 }
 
-/* A child forked by a stepped clone runs freely (exit 42, no SIGTRAP). */
+static int have_step;
+
+/* The tracee's SIGUSR2 handler: forges the saved flags (all ones) for rt_sigreturn. */
+#include <ucontext.h>
+static void forge_flags(int sig, siginfo_t *si, void *uc)
+{
+	(void)sig;
+	(void)si;
+	((ucontext_t *)uc)->uc_mcontext.__flags = ~0UL;
+}
+
+static int getwatch_of(pid_t pid, struct klausscpu_hw_watch *w)
+{
+	struct iovec io = { w, sizeof(*w) };
+
+	memset(w, 0, sizeof(*w));
+	return ptrace(PTRACE_GETREGSET, pid, (void *)NT_KLAUSSCPU_HW_WATCH, &io) ? -errno : 0;
+}
+
+/*
+ * A child forked by a stepped clone runs freely: with PTRACE_O_TRACEFORK the
+ * grandchild is auto-attached, so an inherited SS would show as a SIGTRAP
+ * stop.  It must reach exit 42 with no stop but its initial SIGSTOP, and
+ * its watch regset must be empty.
+ */
 static void test_fork(void)
 {
-	struct stop s;
+	const char *n = "fork-no-step";
 	struct user_pt_regs r = saved;
+	struct klausscpu_hw_watch w;
+	siginfo_t si;
+	pid_t gc = 0;
+	int st, got_trace = 0, got_end = 0, gc_exit = 0, gc_seen = 0, iter = 0;
+	pid_t p;
 	long v;
-	int st, e;
 
 	r.pc = A(ps_fork0);
 	r.r[12] = SYS_clone;
@@ -415,61 +443,191 @@ static void test_fork(void)
 	r.r[1] = r.r[2] = r.r[3] = r.r[4] = 0;
 	r.r[5] = A(&gstatus);
 	if (setregs(&r)) {
-		fail("fork-no-step", "SETREGSET failed");
+		fail(n, "SETREGSET failed");
 		return;
 	}
-	e = resume(PTRACE_SINGLESTEP, 0, &s);
-	if (e) {
-		fail("fork-no-step", "PTRACE_SINGLESTEP: %s", strerror(-e));
+	if (ptrace(PTRACE_SETOPTIONS, child, 0, (void *)(long)PTRACE_O_TRACEFORK)) {
+		fail(n, "SETOPTIONS: %s", strerror(errno));
 		return;
 	}
-	if (check_stop("fork-no-step", &s, TRAP_TRACE, A(ps_fork1), A(ps_fork0)))
-		return;
-	if ((long)s.r.r[12] <= 0) {
-		fail("fork-no-step", "clone returned %ld", (long)s.r.r[12]);
+	if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0) {
+		fail(n, "PTRACE_SINGLESTEP: %s", strerror(errno));
 		return;
 	}
-	if (run_to_trap("fork-no-step", A(ps_fork_end), &s))
+	while ((!got_end || !gc_exit) && ++iter < 100) {
+		p = waitpid(-1, &st, __WALL);
+		if (p < 0) {
+			fail(n, "waitpid: %s", strerror(errno));
+			return;
+		}
+		if (p == child) {
+			int sig, req = got_trace ? PTRACE_CONT : PTRACE_SINGLESTEP;
+
+			if (!WIFSTOPPED(st)) {
+				fail(n, "the tracee died");
+				return;
+			}
+			sig = WSTOPSIG(st);
+			if ((st >> 16) == PTRACE_EVENT_FORK) {
+				unsigned long msg = 0;
+
+				ptrace(PTRACE_GETEVENTMSG, child, 0, &msg);
+				gc = (pid_t)msg;
+			} else if (sig == SIGTRAP) {
+				memset(&si, 0, sizeof(si));
+				ptrace(PTRACE_GETSIGINFO, child, 0, &si);
+				getregs(&r);
+				if (!got_trace) {
+					if (si.si_code != TRAP_TRACE || r.pc != A(ps_fork1) ||
+					    (unsigned long)si.si_addr != A(ps_fork0) ||
+					    (long)r.r[12] <= 0) {
+						fail(n, "the step: si_code %d pc %08lx r12 %ld", si.si_code,
+						     (unsigned long)r.pc, (long)r.r[12]);
+						return;
+					}
+					got_trace = 1;
+					req = PTRACE_CONT;
+				} else {
+					if (si.si_code != TRAP_BRKPT || r.pc != A(ps_fork_end)) {
+						fail(n, "the tracee: SIGTRAP code %d pc %08lx", si.si_code,
+						     (unsigned long)r.pc);
+						return;
+					}
+					got_end = 1;
+					continue;
+				}
+			} else if (sig != SIGCHLD) {
+				fail(n, "the tracee stopped by %s", signame(sig));
+				return;
+			}
+			if (ptrace(req, child, 0, 0) < 0) {
+				fail(n, "resume: %s", strerror(errno));
+				return;
+			}
+			continue;
+		}
+		/* The grandchild (it may be seen before the fork event). */
+		if (!gc)
+			gc = p;
+		if (p != gc) {
+			fail(n, "unknown pid %d", p);
+			return;
+		}
+		if (WIFEXITED(st)) {
+			if (WEXITSTATUS(st) != 42) {
+				fail(n, "the grandchild exit %d, want 42", WEXITSTATUS(st));
+				return;
+			}
+			gc_exit = 1;
+		} else if (WIFSIGNALED(st)) {
+			fail(n, "the grandchild killed by %s", signame(WTERMSIG(st)));
+			return;
+		} else if (WIFSTOPPED(st)) {
+			if (gc_seen || WSTOPSIG(st) != SIGSTOP) {
+				fail(n, "the grandchild stopped by %s%s", signame(WSTOPSIG(st)),
+				     WSTOPSIG(st) == SIGTRAP ? " (an inherited step?)" : "");
+				ptrace(PTRACE_CONT, gc, 0, 0);
+				return;
+			}
+			gc_seen = 1;
+			if (getwatch_of(gc, &w) == 0 &&
+			    (w.wp[0].ctrl | w.wp[1].ctrl | w.wp[0].addr | w.wp[1].addr | w.hit)) {
+				fail(n, "the grandchild's watch regset is not empty");
+				ptrace(PTRACE_CONT, gc, 0, 0);
+				return;
+			}
+			if (ptrace(PTRACE_CONT, gc, 0, 0) < 0) {
+				fail(n, "grandchild CONT: %s", strerror(errno));
+				return;
+			}
+		}
+	}
+	if (!got_end || !gc_exit || !gc_seen) {
+		fail(n, "incomplete: trace %d end %d exit %d seen %d", got_trace, got_end, gc_exit, gc_seen);
 		return;
+	}
+	ptrace(PTRACE_SETOPTIONS, child, 0, 0);
 	errno = 0;
 	v = ptrace(PTRACE_PEEKDATA, child, (void *)A(&gstatus), 0);
-	if (errno) {
-		fail("fork-no-step", "PEEKDATA: %s", strerror(errno));
-		return;
-	}
 	st = (int)v;
-	if (!WIFEXITED(st) || WEXITSTATUS(st) != 42)
-		fail("fork-no-step", "grandchild status %#x (%s %d), want exit 42", st,
-		     WIFSIGNALED(st) ? "signal" : "exit",
-		     WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+	if (errno)
+		fail(n, "PEEKDATA: %s", strerror(errno));
+	else if (!WIFEXITED(st) || WEXITSTATUS(st) != 42)
+		fail(n, "wait4 status %#x, want exit 42", st);
 	else
-		pass("fork-no-step");
+		pass(n);
 }
 
-/* SETREGSET and POKEUSR write only the PC and flags of the frame: no SS. */
+/*
+ * SETREGSET and POKEUSR write only the PC and flags of the frame: no SS.
+ * (a) with every way to reach bit 45 tried, one PTRACE_SINGLESTEP gives
+ * exactly one TRAP_TRACE and PTRACE_CONT then runs to the TRAP.
+ */
 static void test_setregs_no_ss(void)
 {
 	struct user_pt_regs r = saved;
 	struct stop s;
+	int e;
 
-	r.pc = A(ps_sig0);
+	r.pc = A(ps_sig0) | (1UL << 45);
 	r.flags = ~0UL;
 	if (setregs(&r)) {
 		fail("setregs-no-ss", "SETREGSET failed");
 		return;
 	}
 	if (ptrace(PTRACE_POKEUSER, child, (void *)offsetof(struct user_pt_regs, flags),
-		   (void *)~0UL)) {
+		   (void *)~0UL) ||
+	    ptrace(PTRACE_POKEUSER, child, (void *)offsetof(struct user_pt_regs, pc),
+		   (void *)(A(ps_sig0) | (1UL << 45)))) {
 		fail("setregs-no-ss", "POKEUSER: %s", strerror(errno));
 		return;
 	}
-	if (getregs(&r) == 0 && r.flags != 0x7f) {
-		fail("setregs-no-ss", "flags read back %#lx, want 0x7f", r.flags);
+	if (getregs(&r) == 0 && (r.flags != 0x7f || r.pc != A(ps_sig0))) {
+		fail("setregs-no-ss", "flags %#lx pc %#lx read back, want 0x7f %#lx", r.flags,
+		     (unsigned long)r.pc, A(ps_sig0));
 		return;
+	}
+	if (have_step) {
+		e = resume(PTRACE_SINGLESTEP, 0, &s);
+		if (e) {
+			fail("setregs-no-ss", "PTRACE_SINGLESTEP: %s", strerror(-e));
+			return;
+		}
+		if (check_stop("setregs-no-ss", &s, TRAP_TRACE, A(ps_sig1), A(ps_sig0)))
+			return;
+		/* Then the TRAP itself, no TRAP_TRACE: check_stop wants TRAP_BRKPT. */
 	}
 	if (run_to_trap("setregs-no-ss", A(ps_sig1), &s))
 		return;
 	pass("setregs-no-ss");
+}
+
+/*
+ * (b) rt_sigreturn with a forged sigcontext (flags all ones, from the
+ * SIGUSR2 handler) sets no SS: under PTRACE_CONT the block's TRAP is the
+ * next stop, not a TRAP_TRACE.
+ */
+static void test_sigreturn_no_ss(void)
+{
+	struct stop s;
+	int e;
+
+	if (enter_block(A(ps_sig0), 0, 0, 0, 0)) {
+		fail("sigreturn-no-ss", "SETREGSET failed");
+		return;
+	}
+	e = resume(PTRACE_CONT, SIGUSR2, &s);
+	if (e) {
+		fail("sigreturn-no-ss", "PTRACE_CONT: %s", strerror(-e));
+		return;
+	}
+	if (check_stop("sigreturn-no-ss", &s, TRAP_BRKPT, A(ps_sig1), 0))
+		return;
+	if ((s.r.flags & ~0x7fUL) != 0) {
+		fail("sigreturn-no-ss", "flags %#lx", s.r.flags);
+		return;
+	}
+	pass("sigreturn-no-ss");
 }
 
 static void set_slot(struct klausscpu_hw_watch *w, int i, unsigned long addr, unsigned int ctrl)
@@ -657,7 +815,7 @@ static void test_step_emulated(void)
 static void test_watch_kernel(int wfd, int rfd)
 {
 	const uint64_t data = 0x0102030405060708ULL;
-	struct klausscpu_hw_watch w;
+	struct klausscpu_hw_watch w, w0, w1;
 	struct stop s;
 	long v;
 	int e;
@@ -668,12 +826,22 @@ static void test_watch_kernel(int wfd, int rfd)
 	}
 	memset(&w, 0, sizeof(w));
 	set_slot(&w, 0, A(&wvar[0]), 0xff | KLAUSSCPU_WATCH_W | KLAUSSCPU_WATCH_R);
-	if ((e = setwatch(&w)) || enter_block(A(ps_k0), rfd, A(&wvar[0]), 8, SYS_read)) {
+	if ((e = setwatch(&w)) || (e = getwatch(&w0)) ||
+	    enter_block(A(ps_k0), rfd, A(&wvar[0]), 8, SYS_read)) {
 		fail("watch-kernel-write", "set: %s", strerror(-e));
 		return;
 	}
 	if (run_to_trap("watch-kernel-write", A(ps_k1), &s))
 		return;
+	/* A kernel-mode hit would show in the regset (hit) even if no signal came. */
+	if ((e = getwatch(&w1))) {
+		fail("watch-kernel-write", "GETREGSET: %s", strerror(-e));
+		return;
+	}
+	if (memcmp(&w0, &w1, sizeof(w0))) {
+		fail("watch-kernel-write", "the regset changed over read(): hit %#x -> %#x", w0.hit, w1.hit);
+		return;
+	}
 	errno = 0;
 	v = ptrace(PTRACE_PEEKDATA, child, (void *)A(&wvar[0]), 0);
 	memset(&w, 0, sizeof(w));
@@ -693,6 +861,10 @@ static void tracee(int rfd)
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_handler = ps_handler;
 	sigaction(SIGUSR1, &sa, NULL);
+	sa.sa_handler = NULL;
+	sa.sa_sigaction = forge_flags;
+	sa.sa_flags = SA_SIGINFO;
+	sigaction(SIGUSR2, &sa, NULL);
 	if (ptrace(PTRACE_TRACEME, 0, 0, 0))
 		_exit(2);
 	(void)rfd;
@@ -767,8 +939,11 @@ int main(void)
 		if (!fails) test_step_emulated();
 		if (!fails && leave_block()) fail("step-emulated", "the tracee is lost");
 	}
+	have_step = step;
 	if (!fails) test_setregs_no_ss();
 	if (!fails && leave_block()) fail("setregs-no-ss", "the tracee is lost");
+	if (!fails) test_sigreturn_no_ss();
+	if (!fails && leave_block()) fail("sigreturn-no-ss", "the tracee is lost");
 	if (!fails && watch) {
 		test_watch_regset();
 		if (!fails) test_watch();

@@ -33,6 +33,13 @@ struct thread_struct {
 	unsigned int watch_ctrl[2];
 	unsigned int watch_on;
 	unsigned int watch_hit;
+	/*
+	 * The tracer (its struct pid, a reference) that armed SS or the
+	 * watchpoints: a STEP/WATCH or regset access by anyone else finds
+	 * stale state (the tracer died without detaching) and disarms it.
+	 * Dropped by detach and by exit_thread.
+	 */
+	struct pid *udbg_owner;
 };
 
 #define INIT_THREAD	{ }

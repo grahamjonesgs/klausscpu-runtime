@@ -298,6 +298,9 @@ run_step() {
   local why
   why=$(expect_in_order "$OUT/$1.expect" "$OUT/$1.out") || bad "$1: $why"
   grep -aq 'Kernel panic\|Oops' "$OUT/$1.out" && bad "$1: kernel panic"
+  # A kernel WARN ("WARNING: file:line at fn, CPU#n: comm/pid"); not the
+  # userland rcS/sdinit "WARNING: ..." lines some runs expect.
+  grep -aq 'WARNING: .*CPU#[0-9]' "$OUT/$1.out" && bad "$1: kernel WARNING"
   # klausscc's notes of high-speed misuse (50 MHz to a card at default
   # speed or without HS_SAMPLE, sampling changed while busy).
   ! grep -aq 'klausscc sd: CMD[0-9]* at 50 MHz\|klausscc sd: SDM_CFG.s sampling bits' "$OUT/$1.out" ||
@@ -512,6 +515,7 @@ PASS step-signal
 PASS fork-no-step
 PASS step-emulated
 PASS setregs-no-ss
+PASS sigreturn-no-ss
 PASS watch-regset
 PASS watch-write
 PASS watch-read
@@ -527,6 +531,7 @@ ptrace-step: single step not supported
 ptrace-step: watchpoints not supported
 PASS watch-enodev
 PASS setregs-no-ss
+PASS sigreturn-no-ss
 ptrace-step: PASS
 EOF2
   fi
