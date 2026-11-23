@@ -252,6 +252,9 @@ bool klausscpu_misaligned_user(struct pt_regs *regs, unsigned long cause)
 				    current->comm, task_pid_nr(current), 8 * in.bytes,
 				    in.store ? "store" : "load", instruction_pointer(regs), in.ea);
 	instruction_pointer_set(regs, instruction_pointer(regs) + 4 * in.len);
+	/* It was the single-stepped instruction: the step is done (ptrace.c). */
+	if (unlikely(regs->frame & FRAME_SS))
+		klausscpu_emulated_step(regs, instruction_pointer(regs) - 4 * in.len);
 out:
 	local_irq_disable();
 	irqentry_exit(regs, state);

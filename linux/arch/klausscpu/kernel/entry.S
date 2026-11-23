@@ -100,7 +100,10 @@ ENTRY(klausscpu_exc_vector)		/* EVEC */
 	stidx64	r0, r12, PT_ECAUSE
 	mfsr	r2, eaddr
 	stidx64	r2, r12, PT_EADDR
-	/* A system call from user mode goes straight to its handler. */
+	/*
+	 * A system call from user mode goes straight to its handler.  The
+	 * whole ECAUSE is compared: [12:8] are 0 for SYSCALL (MMU_PLAN §13.1).
+	 */
 	fbri	r0, EXC_SYSCALL, 8, 1f	/* NE */
 	fbri	r1, 0, 0, 1f		/* EQ: from the kernel */
 	copy	r0, r12

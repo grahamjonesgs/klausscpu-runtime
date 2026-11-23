@@ -68,8 +68,17 @@ static inline void forget_syscall(struct pt_regs *regs)
 	regs->syscallno = -1;
 }
 
-
-#define arch_has_single_step()	(0)
+/*
+ * Hardware single step (MMU_PLAN §13.2) where CPU_FEATURES[28] says so;
+ * elsewhere PTRACE_SINGLESTEP fails with EIO (kernel/ptrace.c).
+ */
+extern unsigned long klausscpu_cpu_features;
+#define arch_has_single_step()	((klausscpu_cpu_features & CPU_FEAT_USTEP) != 0)
+/* The syscall-exit step report: SIGTRAP/TRAP_TRACE (ptrace.c). */
+#define ARCH_HAS_USER_SINGLE_STEP_REPORT
+/* ptrace.c: STEP and WATCH, and a step that ended in kernel emulation. */
+void klausscpu_do_udbg(struct pt_regs *regs, unsigned long cause);
+void klausscpu_emulated_step(struct pt_regs *regs, unsigned long pc);
 
 #endif /* !__ASSEMBLER__ */
 #endif

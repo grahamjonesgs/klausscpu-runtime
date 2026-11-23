@@ -25,6 +25,11 @@
 #define SR_TLB_PTB	0x35	/* [26:3] PA of the current useg pgd */
 #define SR_TLB_WALK	0x36	/* [0] EN, [12:8] RR: the next walker refill's entry */
 #define SR_TLB_WCNT	0x37	/* 48-bit count of walker refills */
+/* The user watchpoints (MMU_PLAN §13.3, CPU_FEATURES[29]; ILLEGAL without). */
+#define SR_WP0_ADDR	0x40	/* [31:3] the watched doubleword's VA */
+#define SR_WP0_CTRL	0x41	/* [7:0] byte mask, [8] R, [9] W, [10] U */
+#define SR_WP1_ADDR	0x42
+#define SR_WP1_CTRL	0x43
 #define TLB_WALK_EN	0x1
 
 #define STATUS_UM	0x1
@@ -34,6 +39,18 @@
 
 #define TLB_HI_G	0x100
 #define TLB_INDEX_P	0x80000000
+
+/*
+ * ECAUSE is 13 bits (MMU_PLAN §13.1): the cause is [7:0]; [8] GUARD (the
+ * MPU, unused here) and [12:9] the STEP/WATCH details below.  The kernel's
+ * own interrupt marker (IRQ_FLAG, 0x10000) is above them.
+ */
+#define ECAUSE_CAUSE_MASK	0xff
+#define ECAUSE_WP0		(1UL << 9)	/* WATCH: watchpoint 0 matched */
+#define ECAUSE_WP1		(1UL << 10)	/* WATCH: watchpoint 1 matched */
+#define ECAUSE_WRITE		(1UL << 11)	/* WATCH: a store (0: a load) */
+#define ECAUSE_SSTEP		(1UL << 12)	/* the entry also ends a single step */
+#define ECAUSE_UDBG_SHIFT	9		/* [12:9] as the regset's hit bits */
 
 /* ECAUSE[7:0] (MMU_PLAN §4.1; the runtime's exc.h). */
 #define EXC_ILLEGAL		1	/* EADDR = the instruction word */
@@ -49,6 +66,8 @@
 #define EXC_TLB_MISS_LOAD	11	/* EADDR = VA, TLB_HI auto-loaded */
 #define EXC_TLB_MISS_STORE	12
 #define EXC_TLB_MISS_FETCH	13
+#define EXC_STEP		14	/* PC = the successor, EADDR = the stepped PC */
+#define EXC_WATCH		15	/* PC = the successor, EADDR = the access */
 
 /* Frame (MMU_PLAN §3.2). */
 #define FRAME_PC_MASK		0xffffffffUL
@@ -57,6 +76,7 @@
 #define FRAME_INT_MASK_SHIFT	39
 #define FRAME_DI		(1UL << 43)
 #define FRAME_PM		(1UL << 44)
+#define FRAME_SS		(1UL << 45)	/* user single step armed (§13.2) */
 
 /* Address map with TE = 1 (MMU_PLAN §11.2). */
 #define KSEG_BASE	0x80000000UL
@@ -113,6 +133,8 @@ void kl_uart_rx_poll(void);	/* hvc_uart.c: from the timer tick */
 #define CPU_FEAT_TLBWALK	(1UL << 25)	/* the hardware TLB walker (SR_TLB_PTB...) */
 #define CPU_FEAT_L2		(1UL << 26)	/* the unified L2 (kernel/l2.c) */
 #define CPU_FEAT_DCACHE_RANGE	(1UL << 27)	/* cache range ops (D clean/inv, I inv) */
+#define CPU_FEAT_USTEP		(1UL << 28)	/* user single step: frame SS, STEP */
+#define CPU_FEAT_UWATCH		(1UL << 29)	/* two user watchpoints: SR 0x40-0x43, WATCH */
 /* The L2 (klaussCPU branch l2; offsets provisional until its release). */
 #define KL_L2_INFO		(KL_CACHE_BASE + 0x20)	/* CACHE_INFO format */
 #define KL_L2_CTRL		(KL_CACHE_BASE + 0x28)	/* [0] EN, [1] WBINV, [8] BUSY */

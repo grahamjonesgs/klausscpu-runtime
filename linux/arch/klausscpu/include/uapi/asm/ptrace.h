@@ -15,6 +15,7 @@
 #ifndef __ASSEMBLY__
 
 #include <linux/types.h>
+#include <asm/klausscpu-debug.h>	/* single step, NT_KLAUSSCPU_HW_WATCH */
 
 /*
  * Named user_pt_regs, as on arm64: struct user_regs_struct is the C

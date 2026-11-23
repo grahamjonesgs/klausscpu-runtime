@@ -53,6 +53,9 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 	} else {
 		*childregs = *current_pt_regs();
 		childregs->r[12] = 0;		/* the child's fork() returns 0 */
+		/* No single step (copy_process clears it too); the memset above
+		 * dropped the watchpoints: neither is inherited. */
+		childregs->frame &= ~FRAME_SS;
 		if (args->stack)
 			childregs->sp = args->stack;
 		p->thread.tp = (args->flags & CLONE_SETTLS) ? args->tls : mfsr(SR_TP);
@@ -89,8 +92,10 @@ void machine_power_off(void)
 	machine_halt();
 }
 
+/* execve: no watchpoints survive it (start_thread's frame has no SS). */
 void flush_thread(void)
 {
+	klausscpu_watch_flush();
 }
 
 unsigned long __get_wchan(struct task_struct *p)

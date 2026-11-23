@@ -29,4 +29,8 @@ struct thread_info {
 #define HAVE_TIF_POLLING_NRFLAG
 #include <asm-generic/thread_info_tif.h>
 
+/* Arch bits (16-31). */
+#define TIF_SINGLESTEP		16	/* ptrace single step: frame SS (ptrace.c) */
+#define _TIF_SINGLESTEP		BIT(TIF_SINGLESTEP)
+
 #endif

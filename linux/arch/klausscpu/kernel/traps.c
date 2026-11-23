@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * The C side of klausscpu_exc_vector and the INT_VECn stubs: one dispatch
- * on regs->ecause (MMU_PLAN §4.1, or IRQ_FLAG | n for an interrupt).
+ * on regs->ecause (MMU_PLAN §4.1, or IRQ_FLAG | n for an interrupt).  The
+ * cause is ECAUSE[7:0]; [12:8] are GUARD and the STEP/WATCH details
+ * (MMU_PLAN §13.1).
  */
 #include <linux/entry-common.h>
 #include <linux/irq.h>
@@ -45,6 +47,8 @@ static const char *const cause_names[] = {
 	[EXC_TLB_MISS_LOAD] = "TLB miss (load)",
 	[EXC_TLB_MISS_STORE] = "TLB miss (store)",
 	[EXC_TLB_MISS_FETCH] = "TLB miss (fetch)",
+	[EXC_STEP] = "single step",
+	[EXC_WATCH] = "watchpoint",
 };
 
 static bool print_trace_entry(void *loglvl, unsigned long pc)
@@ -106,6 +110,8 @@ asmlinkage void klausscpu_do_syscall(struct pt_regs *regs)
 
 	regs->syscallno = nr;
 	regs->orig_r0 = regs->r[0];
+	/* The SYSCALL's address (EADDR is 0 for it): a step report's si_addr. */
+	regs->eaddr = instruction_pointer(regs) - 4;
 	regs->r[12] = -ENOSYS;
 	if (likely(syscall_enter_from_user_mode_randomize_stack(regs, &nr)) &&
 	    nr >= 0 && nr < NR_syscalls) {
@@ -122,7 +128,8 @@ static void do_bad_exception(struct pt_regs *regs, unsigned long cause, int sig,
 	if (user_mode(regs)) {
 		irqentry_state_t state = irqentry_enter(regs);
 
-		if (show_unhandled_signals)
+		/* Not for a debugger's breakpoint (TRAP in a traced task). */
+		if (show_unhandled_signals && !(sig == SIGTRAP && current->ptrace))
 			pr_info_ratelimited("%s[%d]: %s at pc %08lx eaddr %08lx\n",
 					    current->comm, task_pid_nr(current),
 					    cause < ARRAY_SIZE(cause_names) && cause_names[cause] ?
@@ -156,7 +163,11 @@ asmlinkage void klausscpu_do_exception(struct pt_regs *regs)
 		return;
 	}
 
-	switch (cause & 0xff) {
+	switch (cause & ECAUSE_CAUSE_MASK) {
+	case EXC_STEP:
+	case EXC_WATCH:
+		klausscpu_do_udbg(regs, cause);	/* ptrace.c */
+		return;
 	case EXC_SYSCALL:
 		/* From user mode, klausscpu_exc_vector calls klausscpu_do_syscall. */
 		do_bad_exception(regs, EXC_SYSCALL, SIGILL, ILL_ILLTRP);
@@ -167,15 +178,15 @@ asmlinkage void klausscpu_do_exception(struct pt_regs *regs)
 	case EXC_ACCESS_LOAD:
 	case EXC_ACCESS_STORE:
 	case EXC_ACCESS_FETCH:
-		do_page_fault(regs, cause & 0xff, regs->eaddr);
+		do_page_fault(regs, cause & ECAUSE_CAUSE_MASK, regs->eaddr);
 		return;
 	case EXC_MISALIGNED_LOAD:
 	case EXC_MISALIGNED_STORE:
-		if (user_mode(regs) && klausscpu_misaligned_user(regs, cause & 0xff))
+		if (user_mode(regs) && klausscpu_misaligned_user(regs, cause & ECAUSE_CAUSE_MASK))
 			return;
 		fallthrough;
 	case EXC_MISALIGNED_FETCH:
-		do_bad_exception(regs, cause & 0xff, SIGBUS, BUS_ADRALN);
+		do_bad_exception(regs, cause & ECAUSE_CAUSE_MASK, SIGBUS, BUS_ADRALN);
 		return;
 	case EXC_TRAP:
 		if (!user_mode(regs) && klausscpu_kernel_trap(regs))
@@ -186,7 +197,7 @@ asmlinkage void klausscpu_do_exception(struct pt_regs *regs)
 		do_bad_exception(regs, EXC_PRIVILEGED, SIGILL, ILL_PRVOPC);
 		return;
 	default:
-		do_bad_exception(regs, cause & 0xff, SIGILL, ILL_ILLOPC);
+		do_bad_exception(regs, cause & ECAUSE_CAUSE_MASK, SIGILL, ILL_ILLOPC);
 		return;
 	}
 }

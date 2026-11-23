@@ -126,9 +126,23 @@ void arch_do_signal_or_restart(struct pt_regs *regs)
 	struct ksignal ksig;
 
 	if (get_signal(&ksig)) {
+		bool stepping = test_thread_flag(TIF_SINGLESTEP);
+		int failed;
+
 		if (in_syscall(regs))
 			syscall_restart(regs, &ksig);
-		signal_setup_done(setup_rt_frame(&ksig, sigmask_to_save(), regs), &ksig, 0);
+		failed = setup_rt_frame(&ksig, sigmask_to_save(), regs);
+		/*
+		 * Single-stepping into a handler, as on x86 and arm64: the tracee
+		 * stops (signal_setup_done's ptrace_notify(SIGTRAP)) at the
+		 * handler's first instruction before running it, and the
+		 * tracer's resume sets or clears SS for it.  SS is cleared here
+		 * so that, if nobody resumes it (the tracer is gone), the handler
+		 * runs unstepped.
+		 */
+		if (!failed && stepping)
+			regs->frame &= ~FRAME_SS;
+		signal_setup_done(failed, &ksig, stepping);
 		return;
 	}
 	if (in_syscall(regs))

@@ -23,6 +23,16 @@ struct thread_struct {
 	unsigned long ra;
 	unsigned long tp;
 	unsigned long align_ctl;	/* prctl(PR_SET_UNALIGN): PR_UNALIGN_* */
+	/*
+	 * The ptrace watchpoints (NT_KLAUSSCPU_HW_WATCH, ptrace.c): WPn_ADDR
+	 * and WPn_CTRL as the hardware takes them.  watch_on (some slot
+	 * enabled) makes switch_to load them; watch_hit is the last hit's
+	 * ECAUSE[12:9].
+	 */
+	unsigned long watch_addr[2];
+	unsigned int watch_ctrl[2];
+	unsigned int watch_on;
+	unsigned int watch_hit;
 };
 
 #define INIT_THREAD	{ }
@@ -37,6 +47,9 @@ extern void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long s
 extern unsigned long __get_wchan(struct task_struct *p);
 
 #define cpu_relax()	barrier()
+
+/* ptrace.c: drop current's watchpoints and the SRs (execve). */
+extern void klausscpu_watch_flush(void);
 
 /* prctl(PR_SET_UNALIGN / PR_GET_UNALIGN): kernel/unaligned.c. */
 extern int klausscpu_get_unalign_ctl(struct task_struct *tsk, unsigned long addr);
