@@ -74,7 +74,16 @@ struct klmmio_wait {
  * "wait" if KLMMIO_WAIT takes it.  After a
  * SEG_BLANK write the SEG_* registers read 0x22 per byte, which no packed
  * digit write reproduces: the display's state can't be saved and restored
- * through these registers.
+ * through the glyph registers.
+ *
+ * SEG_RAW and SEG_MODE are on bitstreams with CPU_FEATURES[30]; on older
+ * ones both read 0 and writes are dropped.  SEG_RAW sets each digit's
+ * segments (1 = lit), byte k digit k from the right; this driver's 64-bit
+ * store sets all eight.  It is the storage SEG_ALL reads (SEG_RAW reads
+ * the same), and a write sets SEG_MODE[0], raw mode.  SEG_ALL and
+ * SEG_BLANK leave raw mode, and so do SEG_LOW and SEG_HIGH, which then
+ * also blank the other four digits.  A raw display can be saved (SEG_RAW
+ * with SEG_MODE = 1) and restored by a SEG_RAW write.
  */
 #define KLMMIO_RGB1		0xF0020000ULL	/* RW  [11:8] R, [7:4] G, [3:0] B */
 #define KLMMIO_RGB2		0xF0020008ULL	/* RW */
@@ -82,6 +91,8 @@ struct klmmio_wait {
 #define KLMMIO_SEG_HIGH		0xF0030008ULL	/* W: 4 hex digits [15:0]; R: raw padded upper display */
 #define KLMMIO_SEG_ALL		0xF0030010ULL	/* W: 8 hex digits [31:0]; R: {upper, lower} padded */
 #define KLMMIO_SEG_BLANK	0xF0030018ULL	/* W only: any value blanks both displays */
+#define KLMMIO_SEG_RAW		0xF0030020ULL	/* RW  segments, byte k = digit k from the right: [6:0] a..g, [7] DP */
+#define KLMMIO_SEG_MODE		0xF0030028ULL	/* R   [0] raw mode */
 #define KLMMIO_LEDS		0xF0040000ULL	/* RW  16-bit LED bar */
 #define KLMMIO_SWITCHES		0xF0040008ULL	/* R, wait  16 slide switches */
 #define KLMMIO_TIMER_COUNT	0xF00F0038ULL	/* R   timer cycle counter (32 bits) */

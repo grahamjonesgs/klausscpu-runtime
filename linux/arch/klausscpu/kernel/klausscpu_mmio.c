@@ -91,12 +91,18 @@ static const struct klmmio_reg klmmio_regs[] = {
 	 * 7-segment display: cosmetic, unused by the kernel.  SEG_LOW,
 	 * SEG_HIGH and SEG_ALL take packed hex digits on write and read back
 	 * the raw padded digits; SEG_BLANK blanks on any write and reads
-	 * nothing useful, so it is write-only.
+	 * nothing useful, so it is write-only.  SEG_RAW (bitstreams with
+	 * CPU_FEATURES[30]) sets each digit's segments directly; the driver's
+	 * 64-bit store sets all eight digits and enters raw mode.  SEG_MODE
+	 * reads whether raw mode is on and drops writes, so it is read-only.
+	 * On older bitstreams both read 0 and drop writes.
 	 */
 	{ KLMMIO_SEG_LOW,	KLMMIO_RW },
 	{ KLMMIO_SEG_HIGH,	KLMMIO_RW },
 	{ KLMMIO_SEG_ALL,	KLMMIO_RW },
 	{ KLMMIO_SEG_BLANK,	KLMMIO_W },
+	{ KLMMIO_SEG_RAW,	KLMMIO_RW },
+	{ KLMMIO_SEG_MODE,	KLMMIO_R },
 	/* LED bar: cosmetic, unused by the kernel; reads the last value. */
 	{ KLMMIO_LEDS,		KLMMIO_RW },
 	/*

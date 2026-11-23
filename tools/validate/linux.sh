@@ -79,6 +79,11 @@
 # LINUX_USTEP=0 (emulator) models a bitstream without the user single step
 # and watchpoints (klausscc --no-ustep, klaussCPU MMU_PLAN §13): every mode
 # must still pass, and busybox's ptrace-step reports them unsupported.
+# LINUX_SEG7RAW=0 (emulator) models a bitstream without the 7-segment
+# SEG_RAW / SEG_MODE registers (klausscc --no-seg7raw, CPU_FEATURES[30]):
+# busybox's mmio-test must then report seg-raw-absent.  On the board
+# mmio-test checks whichever the bitstream has; LINUX_SEG7RAW=1 or 0 there
+# also requires that one.
 # Each expected line must appear in the UART output, in order
 # (<outdir>/<step>.out has the run, <outdir>/<step>.expect the lines).
 # Needs linux-ws/linux (linux/fetch.sh).  Exits 1 on any failure.
@@ -124,6 +129,21 @@ if [ "${LINUX_USTEP:-1}" = 0 ]; then
 elif [ "$WHERE" = emu ] && ! "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--no-ustep'; then
   USTEP=0	# a klausscc before the feature (c4ba827) doesn't model it
 fi
+# SEG7RAW: 1 / 0 = mmio-test must find SEG_RAW / not find it; "" = either.
+SEG7RAW_ARGS=()
+SEG7RAW=${LINUX_SEG7RAW:-}
+if [ "$WHERE" = emu ]; then
+  if ! "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--no-seg7raw'; then
+    [ "$SEG7RAW" != 1 ] || die "$KLAUSSCC has no SEG_RAW model (--no-seg7raw)"
+    SEG7RAW=0	# a klausscc before the feature (c2b070a) doesn't model it
+  elif [ "$SEG7RAW" = 0 ]; then
+    SEG7RAW_ARGS=(--no-seg7raw)
+  else
+    SEG7RAW=1
+  fi
+fi
+case $SEG7RAW in '' | 0 | 1) ;; *) die "LINUX_SEG7RAW is 0 or 1" ;; esac
+USTEP_ARGS+=("${SEG7RAW_ARGS[@]}")	# every emulator run passes USTEP_ARGS
 "$KLAUSSCC" --help 2>/dev/null | grep -q -- '--uart-prompt' ||
   die "$KLAUSSCC has no --uart-prompt: build klausscc's mmu branch and set KLAUSSCC"
 [ -d "$RT/linux-ws/linux/.git" ] || die "no kernel checkout: run linux/fetch.sh"
@@ -475,9 +495,11 @@ PASS node
 PASS cpu-features
 PASS leds-readback
 PASS leds-restore
+@SEG7RAW@
 PASS switches
 PASS clock-ms
 PASS write-switches
+PASS write-seg-mode
 PASS read-uart-status
 PASS read-misaligned
 PASS wait-changed
@@ -491,6 +513,7 @@ PASS wait-mask
 PASS wait-eintr
 PASS wait-leds
 PASS wait-clock-ms
+PASS wait-seg-raw
 PASS wait-misaligned
 PASS wait-flags
 PASS wait-timeout-max
@@ -505,6 +528,14 @@ PASS nocap-open
 mmio-test: PASS
 ptrace-step
 EOF2
+  # mmio-test's SEG_RAW lines: which of the two it must take, if known.
+  case $SEG7RAW in
+  1) seg=$'PASS seg-raw-readback\nPASS seg-raw-is-seg-all\nPASS seg-mode-raw\nPASS seg-restore' ;;
+  0) seg='PASS seg-raw-absent' ;;
+  *) seg= ;;
+  esac
+  awk -v seg="$seg" '$0 == "@SEG7RAW@" { if (seg != "") print seg; next } { print }' \
+    "$OUT/busybox.expect" >"$OUT/busybox.expect.tmp" && mv "$OUT/busybox.expect.tmp" "$OUT/busybox.expect"
   # On the board this needs a bitstream with the feature (the release one).
   if [ $USTEP = 1 ] || [ "$WHERE" = board ]; then
     cat >>"$OUT/busybox.expect" <<'EOF2'

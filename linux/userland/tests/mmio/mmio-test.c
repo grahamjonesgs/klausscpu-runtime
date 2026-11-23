@@ -257,6 +257,97 @@ int main(int argc, char **argv)
 			pass("leds-restore");
 	}
 
+	/*
+	 * SEG_RAW and SEG_MODE (CPU_FEATURES[30]): write "01234567" as raw
+	 * segments, read it back (SEG_ALL reads the same storage) and check
+	 * raw mode is on.  Then put the display back: a raw display by a
+	 * SEG_RAW write; a glyph one by SEG_BLANK and then SEG_LOW / SEG_HIGH
+	 * for each half that held hex digits (a half of other glyph codes,
+	 * such as the loader's, comes back blank).  On older bitstreams both
+	 * registers read 0 and a SEG_RAW write changes nothing.
+	 */
+	{
+		const uint64_t pat = 0x3F065B4F666D7D07ULL;	/* "01234567", leftmost first */
+		uint64_t old, mode, all;
+
+		if ((rc = rd(fd, KLMMIO_SEG_RAW, &old)) || (rc = rd(fd, KLMMIO_SEG_MODE, &mode)) ||
+		    (rc = rd(fd, KLMMIO_SEG_ALL, &all)))
+			fail("seg-raw-read", strerror(-rc));
+		else if (!(feat & (1ULL << 30))) {
+			if (old != 0 || mode != 0) {
+				snprintf(why, sizeof(why), "no CPU_FEATURES[30] but SEG_RAW 0x%llx, SEG_MODE 0x%llx",
+					 (unsigned long long)old, (unsigned long long)mode);
+				fail("seg-raw-absent", why);
+			} else if ((rc = wr(fd, KLMMIO_SEG_RAW, pat)))
+				fail("seg-raw-absent", strerror(-rc));
+			else if ((rc = rd(fd, KLMMIO_SEG_RAW, &back)) || back != 0 ||
+				 (rc = rd(fd, KLMMIO_SEG_ALL, &v)) || v != all)
+				fail("seg-raw-absent", rc ? strerror(-rc) : "a SEG_RAW write changed the display");
+			else
+				pass("seg-raw-absent");
+		} else if (old != all)
+			fail("seg-raw-is-seg-all", "SEG_RAW differs from SEG_ALL before the write");
+		else if ((rc = wr(fd, KLMMIO_SEG_RAW, pat)))
+			fail("seg-raw-write", strerror(-rc));
+		else {
+			int exact = 1;
+
+			if ((rc = rd(fd, KLMMIO_SEG_RAW, &back)) || back != pat) {
+				snprintf(why, sizeof(why), "read 0x%llx, want 0x%llx",
+					 (unsigned long long)back, (unsigned long long)pat);
+				fail("seg-raw-readback", rc ? strerror(-rc) : why);
+			} else
+				pass("seg-raw-readback");
+			if ((rc = rd(fd, KLMMIO_SEG_ALL, &v)) || v != pat)
+				fail("seg-raw-is-seg-all", rc ? strerror(-rc) : "SEG_ALL differs from SEG_RAW");
+			else
+				pass("seg-raw-is-seg-all");
+			if ((rc = rd(fd, KLMMIO_SEG_MODE, &v)) || v != 1)
+				fail("seg-mode-raw", rc ? strerror(-rc) : "SEG_MODE isn't 1 after a SEG_RAW write");
+			else
+				pass("seg-mode-raw");
+
+			if (mode & 1)
+				rc = wr(fd, KLMMIO_SEG_RAW, old);
+			else {
+				rc = wr(fd, KLMMIO_SEG_BLANK, 0);
+				for (int h = 0; h < 2 && !rc; h++) {	/* 0: lower (SEG_LOW), 1: upper */
+					uint32_t half = (uint32_t)(old >> (32 * h));
+					uint64_t packed = 0;
+					int hex = 1;
+
+					if (half == 0x22222222u)
+						continue;	/* blank: SEG_BLANK did it */
+					for (int i = 3; i >= 0; i--) {
+						unsigned b = (half >> (8 * i)) & 0xFF;
+
+						if (b > 0x0F)
+							hex = 0;
+						packed = (packed << 4) | (b & 0x0F);
+					}
+					if (hex)
+						rc = wr(fd, h ? KLMMIO_SEG_HIGH : KLMMIO_SEG_LOW, packed);
+					else
+						exact = 0;
+				}
+			}
+			if (rc)
+				fail("seg-restore", strerror(-rc));
+			else if ((rc = rd(fd, KLMMIO_SEG_MODE, &v)) || v != (mode & 1))
+				fail("seg-restore", rc ? strerror(-rc) : "SEG_MODE differs from before");
+			else if (exact && ((rc = rd(fd, KLMMIO_SEG_ALL, &v)) || v != old)) {
+				snprintf(why, sizeof(why), "SEG_ALL 0x%llx, was 0x%llx",
+					 (unsigned long long)v, (unsigned long long)old);
+				fail("seg-restore", rc ? strerror(-rc) : why);
+			} else {
+				if (!exact)
+					printf("INFO seg-restore: display was 0x%llx (glyphs other than hex digits and blank); blanked those\n",
+					       (unsigned long long)old);
+				pass("seg-restore");
+			}
+		}
+	}
+
 	/* SWITCHES: 16 bits. */
 	rc = rd(fd, KLMMIO_SWITCHES, &v);
 	if (rc)
@@ -310,6 +401,7 @@ int main(int argc, char **argv)
 	expect_err("write-clock-ms", wr(fd, KLMMIO_CLOCK_MS, 0), EPERM);
 	expect_err("write-cpu-features", wr(fd, KLMMIO_CPU_FEATURES, 0), EPERM);
 	expect_err("read-seg-blank", rd(fd, KLMMIO_SEG_BLANK, &v), EPERM);
+	expect_err("write-seg-mode", wr(fd, KLMMIO_SEG_MODE, 0), EPERM);
 	/*
 	 * The refused probes are chosen to be harmless should a broken driver
 	 * let them through: non-destructive reads, and writes to read-only or
@@ -424,6 +516,7 @@ int main(int argc, char **argv)
 	expect_err("wait-leds", wt(fd, KLMMIO_LEDS, 0xFFFF, 0, 0, 0, &v), EPERM);
 	expect_err("wait-clock-ms", wt(fd, KLMMIO_CLOCK_MS, ~0ULL, 0, 0, 0, &v), EPERM);
 	expect_err("wait-seg-blank", wt(fd, KLMMIO_SEG_BLANK, ~0ULL, 0, 0, 0, &v), EPERM);
+	expect_err("wait-seg-raw", wt(fd, KLMMIO_SEG_RAW, ~0ULL, 0, 0, 0, &v), EPERM);
 	expect_err("wait-unlisted", wt(fd, 0xF0010010ULL, ~0ULL, 0, 0, 0, &v), EPERM);
 	expect_err("wait-misaligned", wt(fd, KLMMIO_SWITCHES + 4, 0xFFFF, 0, 0, 0, &v), EINVAL);
 	expect_err("wait-flags", wt(fd, KLMMIO_SWITCHES, 0xFFFF, ~sw, 0, 1, &v), EINVAL);
