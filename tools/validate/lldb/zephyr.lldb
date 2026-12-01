@@ -12,7 +12,12 @@ gdb-remote @PORT@
 # [irq-bt] The timer interrupt: sys_clock_isr() <- z_klausscpu_timer_isr
 # (.cfi_signal_frame: a trap handler frame) <- the interrupted code, whose
 # frame is shown at the interrupted PC itself (not PC-1 as for a caller).
-breakpoint set -n sys_clock_isr
+# Stop at sys_clock_isr's first instruction (-K false): past the prologue
+# the PC is already inside code inlined from Zephyr 4.5's inline
+# sys_clock_announce() (sys_clock_lock, arch_irq_lock), which adds three
+# inlined frames and moves the ISR from frame #1 to #4; lldb_e2e.sh checks
+# frames #1 and #2.
+breakpoint set -n sys_clock_isr -K false
 continue
 bt
 frame select 2
