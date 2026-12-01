@@ -79,10 +79,18 @@ fi
 
 . "$HERE/common.sh"
 [ -n "$OUT" ] || OUT=${VALIDATE_OUT:-${TMPDIR:-/tmp}/klausscpu-validate}/$MODE-$(date +%Y%m%d-%H%M%S)
-OUT=$(realpath -m "$OUT"); mkdir -p "$OUT"
-SUM=$OUT/summary.txt; : >"$SUM"
+# Every log and the summary go under OUT: if it cannot be resolved or created,
+# stop here.  Carrying on with an empty OUT wrote to / and, with no FAIL line
+# in an unwritable summary, ended "PASSED".
+ABS=$(realpath -m "$OUT") && [ -n "$ABS" ] || die "cannot resolve the output directory '$OUT'"
+OUT=$ABS
+mkdir -p "$OUT" || die "cannot create the output directory $OUT"
+SUM=$OUT/summary.txt
+: >"$SUM" || die "cannot write $SUM"
 BASE=$HERE/baselines
+NFAIL=0   # failures seen by result() in this shell, independent of $SUM
 result() {   # result PASS|FAIL <check> <detail>
+  [ "$1" = PASS ] || NFAIL=$((NFAIL + 1))
   printf '%-4s %-28s %s\n' "$1" "$2" "$3" | tee -a "$SUM"
 }
 run() {      # run <check> <logfile> <command...> -- PASS/FAIL on the command's status
@@ -289,5 +297,14 @@ esac
 
 echo "---- summary ($OUT) ----"
 cat "$SUM"
-if grep -q '^FAIL' "$SUM"; then echo "validate $MODE: FAILED"; exit 1; fi
+# PASSED needs positive evidence: at least one PASS line in the summary, no
+# FAIL line there, and no failure counted by result() (a FAIL whose summary
+# write was lost still counts; the zephyr mode's results come from a
+# subshell, so the summary is the record for those).
+if [ "$NFAIL" -ne 0 ] || grep -q '^FAIL' "$SUM" 2>/dev/null; then
+  echo "validate $MODE: FAILED"; exit 1
+fi
+if ! grep -q '^PASS' "$SUM" 2>/dev/null; then
+  echo "validate $MODE: FAILED (no check recorded a result in $SUM)"; exit 1
+fi
 echo "validate $MODE: PASSED"

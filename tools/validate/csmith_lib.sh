@@ -45,6 +45,13 @@
 CSMITH=${CSMITH:-$(command -v csmith || true)}
 [ -n "$CSMITH" ] || die "csmith not found (set CSMITH)"
 CSI=${CSMITH_INC:-/usr/include/csmith}
+if [ -z "${CSMITH_INC:-}" ] && [ ! -e "$CSI/csmith.h" ]; then
+  # Not a distro install: look next to the csmith binary, e.g. Homebrew's
+  # <prefix>/include/csmith-2.3.0.
+  for d in "$(dirname "$CSMITH")"/../include/csmith*; do
+    [ -e "$d/csmith.h" ] && { CSI=$(cd "$d" && pwd); break; }
+  done
+fi
 [ -e "$CSI/csmith.h" ] || die "no csmith.h in $CSI (set CSMITH_INC)"
 PICO=$(picolibc_for_toolchain)
 [ -e "$PICO/lib/libc.a" ] || die "no libc.a in $PICO"

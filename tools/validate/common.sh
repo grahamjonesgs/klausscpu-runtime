@@ -22,6 +22,28 @@ RT=$(cd "${KLAUSSCPU_RUNTIME:-$VALIDATE_DIR/../..}" && pwd)
 die() { echo "validate: $*" >&2; exit 2; }
 note() { echo "validate: $*" >&2; }
 
+# The scripts use GNU coreutils (realpath -m, nproc, timeout) and GNU sed
+# (sed -i).  On macOS, put Homebrew's GNU coreutils and sed first on PATH
+# when they are installed; without them, stop instead of running the checks
+# with BSD tools (an empty output directory from a failed 'realpath -m' once
+# let a run "pass", and BSD 'sed -i' silently skips selftest's injections).
+if [ "$(uname -s)" = Darwin ]; then
+  for pkg in coreutils gnu-sed; do
+    for g in "/opt/homebrew/opt/$pkg/libexec/gnubin" "/usr/local/opt/$pkg/libexec/gnubin"; do
+      [ -d "$g" ] || continue
+      case ":$PATH:" in *":$g:"*) ;; *) PATH=$g:$PATH; export PATH ;; esac
+      break
+    done
+  done
+fi
+if [ -z "${VALIDATE_TEXT_ONLY:-}" ]; then
+  realpath -m / >/dev/null 2>&1 && command -v nproc >/dev/null 2>&1 &&
+    command -v timeout >/dev/null 2>&1 ||
+    die "needs GNU coreutils (realpath -m, nproc, timeout); on macOS: brew install coreutils gnu-sed"
+  sed --version 2>/dev/null | grep -q 'GNU sed' ||
+    die "needs GNU sed (sed -i); on macOS: brew install gnu-sed"
+fi
+
 # A script that only compares text (compare.sh) sets VALIDATE_TEXT_ONLY=1
 # before sourcing this file and needs no toolchain.
 if [ -z "${VALIDATE_TEXT_ONLY:-}" ]; then
