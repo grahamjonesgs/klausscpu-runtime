@@ -22,13 +22,16 @@ RT=$(cd "${KLAUSSCPU_RUNTIME:-$VALIDATE_DIR/../..}" && pwd)
 die() { echo "validate: $*" >&2; exit 2; }
 note() { echo "validate: $*" >&2; }
 
-# The scripts use GNU coreutils (realpath -m, nproc, timeout) and GNU sed
-# (sed -i).  On macOS, put Homebrew's GNU coreutils and sed first on PATH
-# when they are installed; without them, stop instead of running the checks
-# with BSD tools (an empty output directory from a failed 'realpath -m' once
-# let a run "pass", and BSD 'sed -i' silently skips selftest's injections).
+# The scripts use GNU coreutils (realpath -m, nproc, timeout), GNU sed
+# (sed -i) and GNU grep (grep -P).  On macOS, put Homebrew's GNU coreutils,
+# sed and grep first on PATH when they are installed; without them, stop
+# instead of running the checks with BSD tools.  Each of these has turned a
+# check into a silent PASS: an empty output directory from a failed
+# 'realpath -m'; BSD 'sed -i' skipping selftest's injections; and BSD grep
+# rejecting -P, so "! grep -qP '\t(DIFF|...)\t' results.tsv" in
+# g_invariance.sh and cfi_run.sh was true whatever the results were.
 if [ "$(uname -s)" = Darwin ]; then
-  for pkg in coreutils gnu-sed; do
+  for pkg in coreutils gnu-sed grep; do
     for g in "/opt/homebrew/opt/$pkg/libexec/gnubin" "/usr/local/opt/$pkg/libexec/gnubin"; do
       [ -d "$g" ] || continue
       case ":$PATH:" in *":$g:"*) ;; *) PATH=$g:$PATH; export PATH ;; esac
@@ -39,9 +42,11 @@ fi
 if [ -z "${VALIDATE_TEXT_ONLY:-}" ]; then
   realpath -m / >/dev/null 2>&1 && command -v nproc >/dev/null 2>&1 &&
     command -v timeout >/dev/null 2>&1 ||
-    die "needs GNU coreutils (realpath -m, nproc, timeout); on macOS: brew install coreutils gnu-sed"
+    die "needs GNU coreutils (realpath -m, nproc, timeout); on macOS: brew install coreutils gnu-sed grep"
   sed --version 2>/dev/null | grep -q 'GNU sed' ||
     die "needs GNU sed (sed -i); on macOS: brew install gnu-sed"
+  printf 'a\tb\n' | grep -qP '\tb$' 2>/dev/null ||
+    die "needs GNU grep (grep -P); on macOS: brew install grep"
 fi
 
 # A script that only compares text (compare.sh) sets VALIDATE_TEXT_ONLY=1

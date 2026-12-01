@@ -43,14 +43,15 @@ problem.
 | `JOBS` | parallel jobs (default `nproc`) |
 | `KLAUSSCPU_BOARD_IP`, `KLAUSSCPU_SSH_PASS` | the board's address for the Zephyr VNC grabs and SSH session (default 192.168.68.59, and ssh_server.c's default password) |
 | `ZEPHYR_WS` | the west workspace (default `<runtime>/zephyr-ws`) |
-| host tools | `gcc` with ASan/UBSan, `csmith` (and `/usr/include/csmith`, else the `include/csmith*` next to the binary; `CSMITH_INC` overrides), `python3` (PIL for the VNC grabs), `flock`, `ssh`, GNU coreutils and GNU sed |
+| host tools | `gcc` with ASan/UBSan, `csmith` (and `/usr/include/csmith`, else the `include/csmith*` next to the binary; `CSMITH_INC` overrides), `python3` (PIL for the VNC grabs), `flock`, `ssh`, GNU coreutils, GNU sed and GNU grep |
 
-On macOS, `brew install coreutils gnu-sed csmith flock bash` (and `meson`
-for `build-picolibc.sh`); `common.sh` puts Homebrew's GNU `coreutils` and
-`sed` first on `PATH` itself and stops if they are missing.  `quick` and
-`selftest` run on macOS.  The board modes need `flock`, and `full` needs
-bash 4 or later (`mapfile`, `declare -A`): macOS ships 3.2, so Homebrew's
-bash must come before `/bin` on `PATH` (the scripts use `#!/usr/bin/env bash`).
+On macOS, `brew install coreutils gnu-sed grep csmith flock bash` (and
+`meson` for `build-picolibc.sh`; `swig` for an lldb with the Python the
+FreeRTOS thread plugin needs); `common.sh` puts Homebrew's GNU `coreutils`,
+`sed` and `grep` first on `PATH` itself and stops if they are missing.  The
+board modes need `flock`, and `full` needs bash 4 or later (`mapfile`,
+`declare -A`): macOS ships 3.2, so Homebrew's bash must come before `/bin`
+on `PATH` (the scripts use `#!/usr/bin/env bash`).
 
 The runtime checkout must have its gitignored prerequisites: `picolibc-install`
 (`./build-picolibc.sh`), and for the network programs `lwip` (`./get-lwip.sh`);
